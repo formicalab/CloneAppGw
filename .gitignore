@@ -1,0 +1,28 @@
+# PowerShell
+*.ps1xml
+*.psm1.bak
+*.psd1.bak
+
+# Module output
+output/
+publish/
+
+# Test results & coverage
+Tests/
+TestResults/
+coverage.xml
+*.coverage
+
+# VS Code
+.vscode/
+
+# OS files
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Temporary files
+*.tmp
+*.log
+*.bak
+~$*
