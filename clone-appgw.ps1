@@ -45,6 +45,10 @@
     zone-redundancy than the source (e.g. source has no zones but target should
     be zone-redundant). Pass an empty array @() to explicitly create without zones.
 
+.PARAMETER TargetLocation
+    Azure region for the target AppGw (e.g. 'italynorth', 'westeurope').
+    Overrides the source location. If omitted, the source location is used.
+
 .PARAMETER TargetUserAssignedIdentityIds
     Array of managed identity resource IDs for the target (Direct mode only).
 
@@ -123,6 +127,11 @@ param(
     [string[]]$TargetZones,
 
     [Parameter(ParameterSetName = 'Direct')]
+    [Parameter(ParameterSetName = 'Import')]
+    [ValidateNotNullOrEmpty()]
+    [string]$TargetLocation,
+
+    [Parameter(ParameterSetName = 'Direct')]
     [string[]]$TargetUserAssignedIdentityIds,
 
     # ── Export mode ──────────────────────────────────────────────────────
@@ -143,25 +152,25 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$script:ApiVersionAppGw    = '2024-05-01'
-$script:ApiVersionDiag     = '2021-05-01-preview'
+$script:ApiVersionAppGw = '2025-05-01'
+$script:ApiVersionDiag = '2021-05-01-preview'
 $script:ApiVersionFeatures = '2021-07-01'
-$script:ApiVersionNetwork  = '2024-05-01'
+$script:ApiVersionNetwork = '2025-05-01'
 
 # Sub-resource array names shared by Remove-ReadOnlyProps and Compare-AppGwConfig.
 # Keep one list to prevent drift.
 $script:SubResourceArrays = @(
-    'backendAddressPools',             'backendHttpSettingsCollection',
-    'backendSettingsCollection',       'frontendIPConfigurations',
-    'frontendPorts',                   'gatewayIPConfigurations',
-    'httpListeners',                   'listeners',
-    'loadDistributionPolicies',        'probes',
-    'redirectConfigurations',          'requestRoutingRules',
-    'rewriteRuleSets',                'routingRules',
-    'sslCertificates',                'trustedRootCertificates',
-    'trustedClientCertificates',       'authenticationCertificates',
-    'urlPathMaps',                     'sslProfiles',
-    'privateLinkConfigurations',       'entraJWTValidationConfigs'
+    'backendAddressPools', 'backendHttpSettingsCollection',
+    'backendSettingsCollection', 'frontendIPConfigurations',
+    'frontendPorts', 'gatewayIPConfigurations',
+    'httpListeners', 'listeners',
+    'loadDistributionPolicies', 'probes',
+    'redirectConfigurations', 'requestRoutingRules',
+    'rewriteRuleSets', 'routingRules',
+    'sslCertificates', 'trustedRootCertificates',
+    'trustedClientCertificates', 'authenticationCertificates',
+    'urlPathMaps', 'sslProfiles',
+    'privateLinkConfigurations', 'entraJWTValidationConfigs'
 )
 
 # Diagnostic setting sink property → friendly type name.
@@ -185,13 +194,13 @@ function Write-Log {
         [ValidateSet('INFO', 'WARN', 'ERROR', 'SUCCESS', 'DEBUG')]
         [string]$Level = 'INFO'
     )
-    $ts    = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
     $color = switch ($Level) {
-        'INFO'    { 'Cyan'     }
-        'WARN'    { 'Yellow'   }
-        'ERROR'   { 'Red'      }
-        'SUCCESS' { 'Green'    }
-        'DEBUG'   { 'DarkGray' }
+        'INFO' { 'Cyan' }
+        'WARN' { 'Yellow' }
+        'ERROR' { 'Red' }
+        'SUCCESS' { 'Green' }
+        'DEBUG' { 'DarkGray' }
     }
     Write-Host "[$ts] [$Level] $Message" -ForegroundColor $color
 }
@@ -311,6 +320,47 @@ function Invoke-ArmRestMethod {
     $response.Content | ConvertFrom-Json -AsHashtable
 }
 
+function Invoke-ArmWithRetry {
+    <#
+    .SYNOPSIS
+        Calls Invoke-ArmRestMethod with automatic retry for transient failures
+        (429 / 500 / 502 / 503 / 504). Honours Retry-After header when present.
+    #>
+    param(
+        [Parameter(Mandatory)]
+        [ValidateSet('GET', 'POST', 'PUT', 'DELETE')]
+        [string]$Method,
+
+        [Parameter(Mandatory)][string]$Path,
+        [object]$Body,
+        [int]$MaxRetries = 5,
+        [int]$BaseDelaySeconds = 10
+    )
+
+    $retryable = @(429, 500, 502, 503, 504)
+
+    for ($attempt = 1; $attempt -le ($MaxRetries + 1); $attempt++) {
+        $params = @{ Method = $Method; Path = $Path; RawResponse = $true }
+        if ($Body) { $params['Body'] = $Body }
+
+        $response = Invoke-ArmRestMethod @params
+
+        if ($response.StatusCode -notin $retryable -or $attempt -gt $MaxRetries) {
+            return $response
+        }
+
+        # Determine delay: honour Retry-After header, otherwise exponential backoff
+        $retryAfter = $null
+        try { $retryAfter = [int]($response.Headers['Retry-After'] | Select-Object -First 1) } catch {}
+        $delay = if ($retryAfter -and $retryAfter -gt 0) { $retryAfter } else {
+            [math]::Min($BaseDelaySeconds * [math]::Pow(2, $attempt - 1), 120)
+        }
+
+        Write-Log "REST $Method $($Path.Split('?')[0]) returned $($response.StatusCode) — retry $attempt/$MaxRetries in ${delay}s..." -Level WARN
+        Start-Sleep -Seconds $delay
+    }
+}
+
 function Get-AppGwJson {
     <#
     .SYNOPSIS
@@ -333,7 +383,7 @@ function Get-DiagnosticSettings {
     #>
     param([Parameter(Mandatory)][string]$ResourceId)
 
-    $path     = "${ResourceId}/providers/Microsoft.Insights/diagnosticSettings?api-version=$script:ApiVersionDiag"
+    $path = "${ResourceId}/providers/Microsoft.Insights/diagnosticSettings?api-version=$script:ApiVersionDiag"
     $response = Invoke-ArmRestMethod -Method GET -Path $path -AllowNotFound
     if (-not $response) { return @() }
     [array]($response['value'] ?? @())
@@ -357,11 +407,16 @@ function Remove-ReadOnlyProps {
         $AppGw.Remove($key)
     }
 
+    # Normalize zone order (order is not significant for Azure)
+    if ($AppGw['zones'] -is [array] -and $AppGw['zones'].Count -gt 0) {
+        $AppGw['zones'] = @($AppGw['zones'] | Sort-Object)
+    }
+
     # ── properties.* ────────────────────────────────────────────────────
     $props = $AppGw['properties']
     if ($props) {
         foreach ($key in @('provisioningState', 'operationalState', 'resourceGuid',
-                           'defaultPredefinedSslPolicy', 'privateEndpointConnections')) {
+                'defaultPredefinedSslPolicy', 'privateEndpointConnections')) {
             $props.Remove($key)
         }
     }
@@ -399,7 +454,7 @@ function Remove-ReadOnlyProps {
     # urlPathMaps[].properties.pathRules[]
     [array]$urlPathMaps = $props['urlPathMaps']
     foreach ($upm in ($urlPathMaps ?? @())) {
-        [array]$pathRules = Get-NestedValue $upm 'properties','pathRules'
+        [array]$pathRules = Get-NestedValue $upm 'properties', 'pathRules'
         foreach ($pr in ($pathRules ?? @())) {
             $pr.Remove('etag'); $pr.Remove('id'); $pr.Remove('type')
             $pr['properties']?.Remove('provisioningState')
@@ -409,7 +464,7 @@ function Remove-ReadOnlyProps {
     # privateLinkConfigurations[].properties.ipConfigurations[]
     [array]$plConfigs = $props['privateLinkConfigurations']
     foreach ($plc in ($plConfigs ?? @())) {
-        [array]$ipConfigs = Get-NestedValue $plc 'properties','ipConfigurations'
+        [array]$ipConfigs = Get-NestedValue $plc 'properties', 'ipConfigurations'
         foreach ($ipc in ($ipConfigs ?? @())) {
             $ipc.Remove('etag'); $ipc.Remove('id'); $ipc.Remove('type')
             $ipc['properties']?.Remove('provisioningState')
@@ -419,7 +474,7 @@ function Remove-ReadOnlyProps {
     # loadDistributionPolicies[].properties.loadDistributionTargets[]
     [array]$ldPolicies = $props['loadDistributionPolicies']
     foreach ($ldp in ($ldPolicies ?? @())) {
-        [array]$ldTargets = Get-NestedValue $ldp 'properties','loadDistributionTargets'
+        [array]$ldTargets = Get-NestedValue $ldp 'properties', 'loadDistributionTargets'
         foreach ($ldt in ($ldTargets ?? @())) {
             $ldt.Remove('etag'); $ldt.Remove('id'); $ldt.Remove('type')
             $ldt['properties']?.Remove('provisioningState')
@@ -567,7 +622,7 @@ function Update-ExternalRefs {
 
     # ── Warn if target subnet is the same as source subnet ──────────────
     foreach ($gic in @($props['gatewayIPConfigurations'] ?? @())) {
-        $srcSubnetId = Get-NestedValue $gic 'properties','subnet','id'
+        $srcSubnetId = Get-NestedValue $gic 'properties', 'subnet', 'id'
         if ($srcSubnetId -and $srcSubnetId -eq $TargetSubnetId) {
             Write-Log ("Target subnet is the same as the source subnet ($TargetSubnetId). " +
                 "While multiple AppGws can share a subnet, this reduces the number of available " +
@@ -578,7 +633,7 @@ function Update-ExternalRefs {
 
     # ── gatewayIPConfigurations → subnet ────────────────────────────────
     foreach ($gic in @($props['gatewayIPConfigurations'] ?? @())) {
-        $gicSubnet = Get-NestedValue $gic 'properties','subnet'
+        $gicSubnet = Get-NestedValue $gic 'properties', 'subnet'
         if ($gicSubnet) {
             $gicSubnet['id'] = $TargetSubnetId
         }
@@ -601,7 +656,7 @@ function Update-ExternalRefs {
 
         # Private IP address override
         if ($TargetPrivateIpAddress -and $feProps.ContainsKey('privateIPAddress')) {
-            $feProps['privateIPAddress']          = $TargetPrivateIpAddress
+            $feProps['privateIPAddress'] = $TargetPrivateIpAddress
             $feProps['privateIPAllocationMethod'] = 'Static'
         }
     }
@@ -610,7 +665,7 @@ function Update-ExternalRefs {
     if ($TargetPrivateLinkSubnetId) {
         foreach ($plc in @($props['privateLinkConfigurations'] ?? @())) {
             foreach ($ipc in @($plc['properties']['ipConfigurations'] ?? @())) {
-                $ipcSubnet = Get-NestedValue $ipc 'properties','subnet'
+                $ipcSubnet = Get-NestedValue $ipc 'properties', 'subnet'
                 if ($ipcSubnet) {
                     $ipcSubnet['id'] = $TargetPrivateLinkSubnetId
                 }
@@ -671,15 +726,21 @@ function Update-SslCertificates {
 function Update-TargetIdentity {
     <#
     .SYNOPSIS
-        Sets target-specific top-level properties (name, zones).
-        Location, tags, sku, and identity (if not overridden) are kept from source.
+        Sets target-specific top-level properties (name, location, zones).
+        Tags, sku, and identity (if not overridden) are kept from source.
     #>
     param(
         [Parameter(Mandatory)][hashtable]$AppGw,
         [Parameter(Mandatory)][string]$TargetAppGwName,
-        [string[]]$TargetZones
+        [string[]]$TargetZones,
+        [string]$TargetLocation
     )
     $AppGw['name'] = $TargetAppGwName
+
+    if ($PSBoundParameters.ContainsKey('TargetLocation')) {
+        $AppGw['location'] = $TargetLocation
+        Write-Log "Location overridden to: $TargetLocation" -Level INFO
+    }
 
     if ($PSBoundParameters.ContainsKey('TargetZones')) {
         if ($TargetZones -and $TargetZones.Count -gt 0) {
@@ -709,8 +770,8 @@ function Test-SkuCompatibility {
         [Parameter(Mandatory)][hashtable]$SourceAppGw,
         [Parameter(Mandatory)][hashtable]$TargetAppGw
     )
-    $srcTier = Get-NestedValue $SourceAppGw 'properties','sku','tier'
-    $tgtTier = Get-NestedValue $TargetAppGw 'properties','sku','tier'
+    $srcTier = Get-NestedValue $SourceAppGw 'properties', 'sku', 'tier'
+    $tgtTier = Get-NestedValue $TargetAppGw 'properties', 'sku', 'tier'
     if ($srcTier -and $tgtTier -and $srcTier -ne $tgtTier) {
         Write-Log "SKU tier mismatch: source='$srcTier' target='$tgtTier'. Changing between Standard_v2 and WAF_v2 may require a WAF policy. Verify compatibility." -Level WARN
     }
@@ -724,22 +785,24 @@ function Show-AdvisoryWarnings {
     #>
     param(
         [Parameter(Mandatory)][hashtable]$AppGw,
-        [Parameter(Mandatory)][string]$TargetSubscriptionId
+        [Parameter(Mandatory)][string]$TargetSubscriptionId,
+        [Parameter(Mandatory)][string]$TargetLocation
     )
 
     $props = $AppGw['properties']
+    $sourceLocation = $AppGw['location'] ?? ''
 
     # ── Cross-subscription WAF policy warning ────────────────────────
     $wafIds = [System.Collections.Generic.List[string]]@()
-    $topFp = Get-NestedValue $props 'firewallPolicy','id'
+    $topFp = Get-NestedValue $props 'firewallPolicy', 'id'
     if ($topFp) { $wafIds.Add($topFp) }
     foreach ($hl in @($props['httpListeners'] ?? @())) {
-        $fp = Get-NestedValue $hl 'properties','firewallPolicy','id'
+        $fp = Get-NestedValue $hl 'properties', 'firewallPolicy', 'id'
         if ($fp) { $wafIds.Add($fp) }
     }
     foreach ($upm in @($props['urlPathMaps'] ?? @())) {
-        foreach ($pr in @((Get-NestedValue $upm 'properties','pathRules') ?? @())) {
-            $fp = Get-NestedValue $pr 'properties','firewallPolicy','id'
+        foreach ($pr in @((Get-NestedValue $upm 'properties', 'pathRules') ?? @())) {
+            $fp = Get-NestedValue $pr 'properties', 'firewallPolicy', 'id'
             if ($fp) { $wafIds.Add($fp) }
         }
     }
@@ -749,21 +812,25 @@ function Show-AdvisoryWarnings {
             if ($wafSub -ne $TargetSubscriptionId) {
                 Write-Log "WAF policy '$wafId' is in subscription '$wafSub', which differs from the target subscription '$TargetSubscriptionId'. Ensure cross-subscription access is configured." -Level WARN
             }
-        } catch { <# non-parseable id — skip #> }
+        }
+        catch { <# non-parseable id — skip #> }
     }
 
     # ── Cross-region KeyVault warning ────────────────────────────────
-    $hasKvCerts = $false
-    foreach ($cert in @($props['sslCertificates'] ?? @())) {
-        if (Get-NestedValue $cert 'properties','keyVaultSecretId') { $hasKvCerts = $true; break }
-    }
-    if (-not $hasKvCerts) {
-        foreach ($cert in @($props['trustedRootCertificates'] ?? @())) {
-            if (Get-NestedValue $cert 'properties','keyVaultSecretId') { $hasKvCerts = $true; break }
+    $isCrossRegion = $sourceLocation -and $TargetLocation -and ($sourceLocation -ne $TargetLocation)
+    if ($isCrossRegion) {
+        $hasKvCerts = $false
+        foreach ($cert in @($props['sslCertificates'] ?? @())) {
+            if (Get-NestedValue $cert 'properties', 'keyVaultSecretId') { $hasKvCerts = $true; break }
         }
-    }
-    if ($hasKvCerts) {
-        Write-Log "Source AppGw uses KeyVault-referenced certificates. If the target is in a different region, ensure the Key Vault is accessible from that region." -Level WARN
+        if (-not $hasKvCerts) {
+            foreach ($cert in @($props['trustedRootCertificates'] ?? @())) {
+                if (Get-NestedValue $cert 'properties', 'keyVaultSecretId') { $hasKvCerts = $true; break }
+            }
+        }
+        if ($hasKvCerts) {
+            Write-Log "Target region '$TargetLocation' differs from source region '$sourceLocation'. Ensure the Key Vault is accessible from the target region." -Level WARN
+        }
     }
 }
 
@@ -800,7 +867,7 @@ function Find-ExternalReferences {
     # Per-listener
     [array]$httpListeners = $props['httpListeners'] ?? @()
     for ($i = 0; $i -lt $httpListeners.Count; $i++) {
-        $fp = Get-NestedValue $httpListeners[$i] 'properties','firewallPolicy'
+        $fp = Get-NestedValue $httpListeners[$i] 'properties', 'firewallPolicy'
         if ($fp) {
             $refs.Add(@{ jsonPath = "appGateway.properties.httpListeners[$i].properties.firewallPolicy.id"; currentValue = $fp['id']; type = 'WAF Policy' })
         }
@@ -809,9 +876,9 @@ function Find-ExternalReferences {
     # Per-path-rule
     [array]$urlPathMaps = $props['urlPathMaps'] ?? @()
     for ($i = 0; $i -lt $urlPathMaps.Count; $i++) {
-        [array]$pathRules = (Get-NestedValue $urlPathMaps[$i] 'properties','pathRules') ?? @()
+        [array]$pathRules = (Get-NestedValue $urlPathMaps[$i] 'properties', 'pathRules') ?? @()
         for ($j = 0; $j -lt $pathRules.Count; $j++) {
-            $fp = Get-NestedValue $pathRules[$j] 'properties','firewallPolicy'
+            $fp = Get-NestedValue $pathRules[$j] 'properties', 'firewallPolicy'
             if ($fp) {
                 $refs.Add(@{ jsonPath = "appGateway.properties.urlPathMaps[$i].properties.pathRules[$j].properties.firewallPolicy.id"; currentValue = $fp['id']; type = 'WAF Policy' })
             }
@@ -823,7 +890,7 @@ function Find-ExternalReferences {
     foreach ($arrayName in @('sslCertificates', 'trustedRootCertificates')) {
         [array]$certs = $props[$arrayName] ?? @()
         for ($i = 0; $i -lt $certs.Count; $i++) {
-            $kvId = Get-NestedValue $certs[$i] 'properties','keyVaultSecretId'
+            $kvId = Get-NestedValue $certs[$i] 'properties', 'keyVaultSecretId'
             if ($kvId) {
                 $refs.Add(@{ jsonPath = "appGateway.properties.${arrayName}[$i].properties.keyVaultSecretId"; currentValue = $kvId; type = 'KeyVault Secret' })
             }
@@ -875,11 +942,11 @@ function Test-NetworkIsolation {
         [Parameter(Mandatory)][string]$TargetSubscriptionId
     )
 
-    $sourceIsolated = (Get-NestedValue $SourceAppGw 'properties','networkIsolationEnabled') -eq $true
+    $sourceIsolated = (Get-NestedValue $SourceAppGw 'properties', 'networkIsolationEnabled') -eq $true
 
     $featurePath = "/subscriptions/$TargetSubscriptionId/providers/Microsoft.Features/providers/Microsoft.Network/features/EnableApplicationGatewayNetworkIsolation?api-version=$script:ApiVersionFeatures"
     $featureResp = Invoke-ArmRestMethod -Method GET -Path $featurePath -AllowNotFound
-    $flagRegistered = (Get-NestedValue $featureResp 'properties','state') -eq 'Registered'
+    $flagRegistered = (Get-NestedValue $featureResp 'properties', 'state') -eq 'Registered'
 
     if ($sourceIsolated -and -not $flagRegistered) {
         Write-Fatal (
@@ -927,9 +994,9 @@ function Test-TargetInfrastructure {
     }
     Write-Log "Target resource group '$TargetResourceGroupName' exists." -Level INFO
 
-    $sourceIsolated = (Get-NestedValue $SourceAppGw 'properties','networkIsolationEnabled') -eq $true
-    $skuTier        = (Get-NestedValue $SourceAppGw 'properties','sku','tier') ?? 'Standard_v2'
-    $isV2           = $skuTier -match 'v2'
+    $sourceIsolated = (Get-NestedValue $SourceAppGw 'properties', 'networkIsolationEnabled') -eq $true
+    $skuTier = (Get-NestedValue $SourceAppGw 'properties', 'sku', 'tier') ?? 'Standard_v2'
+    $isV2 = $skuTier -match 'v2'
 
     # ── Parse subnet ID ────────────────────────────────────────────────
     if ($TargetSubnetId -match '/subnets/([^/]+)$') {
@@ -1006,7 +1073,7 @@ function Test-TargetInfrastructure {
 
     # ── Check 9: Private Link subnet exists ────────────────────────────
     if ($TargetPrivateLinkSubnetId) {
-        $plPath   = "${TargetPrivateLinkSubnetId}?api-version=$script:ApiVersionNetwork"
+        $plPath = "${TargetPrivateLinkSubnetId}?api-version=$script:ApiVersionNetwork"
         $plSubnet = Invoke-ArmRestMethod -Method GET -Path $plPath -AllowNotFound
         if (-not $plSubnet) {
             Write-Fatal "Target Private Link subnet does not exist: $TargetPrivateLinkSubnetId"
@@ -1029,13 +1096,13 @@ function Test-TargetInfrastructure {
     }
     else {
         # ── Non-isolated checks (12-14) ────────────────────────────────
-        $nsgId = Get-NestedValue $subnetData 'properties','networkSecurityGroup','id'
+        $nsgId = Get-NestedValue $subnetData 'properties', 'networkSecurityGroup', 'id'
         if ($nsgId) {
             $nsgPath = "${nsgId}?api-version=$script:ApiVersionNetwork"
             $nsgData = Invoke-ArmRestMethod -Method GET -Path $nsgPath -AllowNotFound
             if ($nsgData) {
-                [array]$rules      = $nsgData['properties']['securityRules'] ?? @()
-                $gwManagerPorts    = $isV2 ? '65200-65535' : '65503-65534'
+                [array]$rules = $nsgData['properties']['securityRules'] ?? @()
+                $gwManagerPorts = $isV2 ? '65200-65535' : '65503-65534'
 
                 # Check 13: GatewayManager inbound
                 $hasGwMgr = $false
@@ -1043,7 +1110,7 @@ function Test-TargetInfrastructure {
                     $rp = $r['properties']
                     if ($rp['direction'] -eq 'Inbound' -and $rp['access'] -eq 'Allow' -and
                         ($rp['sourceAddressPrefix'] -eq 'GatewayManager' -or
-                         'GatewayManager' -in @($rp['sourceAddressPrefixes'] ?? @()))) {
+                        'GatewayManager' -in @($rp['sourceAddressPrefixes'] ?? @()))) {
                         $hasGwMgr = $true; break
                     }
                 }
@@ -1057,7 +1124,7 @@ function Test-TargetInfrastructure {
                     $rp = $r['properties']
                     if ($rp['direction'] -eq 'Outbound' -and $rp['access'] -eq 'Allow' -and
                         ($rp['destinationAddressPrefix'] -eq 'Internet' -or
-                         'Internet' -in @($rp['destinationAddressPrefixes'] ?? @()))) {
+                        'Internet' -in @($rp['destinationAddressPrefixes'] ?? @()))) {
                         $hasInetOut = $true; break
                     }
                 }
@@ -1082,7 +1149,7 @@ function Test-ManagedIdentityExists {
         [Parameter(Mandatory)][hashtable]$AppGw
     )
 
-    $uai = Get-NestedValue $AppGw 'identity','userAssignedIdentities'
+    $uai = Get-NestedValue $AppGw 'identity', 'userAssignedIdentities'
     if (-not $uai -or $uai -isnot [hashtable] -or $uai.Count -eq 0) {
         return @{}  # No identity to validate
     }
@@ -1091,13 +1158,13 @@ function Test-ManagedIdentityExists {
 
     foreach ($uaiId in $uai.Keys) {
         $uaiShortName = ($uaiId -split '/')[-1]
-        $msiPath = "${uaiId}?api-version=2023-01-31"
+        $msiPath = "${uaiId}?api-version=2024-11-30"
 
         # Use RawResponse to handle 401/403 (cross-tenant) and 404 ourselves
         $response = Invoke-ArmRestMethod -Method GET -Path $msiPath -RawResponse
         if ($response.StatusCode -ge 200 -and $response.StatusCode -lt 300) {
             $msiData = $response.Content | ConvertFrom-Json -AsHashtable
-            $msiPrincipalId = Get-NestedValue $msiData 'properties','principalId'
+            $msiPrincipalId = Get-NestedValue $msiData 'properties', 'principalId'
             if ($msiPrincipalId) { $principalMap[$uaiId] = $msiPrincipalId }
             Write-Log "Identity '$uaiShortName' exists (principalId: $msiPrincipalId)." -Level DEBUG
             continue
@@ -1159,17 +1226,17 @@ function Test-DiagnosticSinks {
 
     # API versions for each resource type
     $apiVersionMap = @{
-        'Log Analytics Workspace' = '2023-09-01'
-        'Storage Account'         = '2023-05-01'
+        'Log Analytics Workspace' = '2025-07-01'
+        'Storage Account'         = '2025-06-01'
         'Event Hub'               = '2024-01-01'
         'Marketplace Partner'     = '2024-01-01'
     }
 
     foreach ($entry in $sinks.GetEnumerator()) {
-        $resourceId  = $entry.Key
-        $sinkType    = $entry.Value
-        $shortName   = ($resourceId -split '/')[-1]
-        $apiVersion  = $apiVersionMap[$sinkType] ?? '2023-01-01'
+        $resourceId = $entry.Key
+        $sinkType = $entry.Value
+        $shortName = ($resourceId -split '/')[-1]
+        $apiVersion = $apiVersionMap[$sinkType] ?? '2023-01-01'
 
         # For Event Hub auth rules the resource path is already the full path
         $getPath = "${resourceId}?api-version=$apiVersion"
@@ -1218,7 +1285,7 @@ function Test-KeyVaultAccess {
     [System.Collections.Generic.List[string]]$kvSecretIds = @()
     foreach ($arrayName in @('sslCertificates', 'trustedRootCertificates')) {
         foreach ($cert in @($AppGw['properties'][$arrayName] ?? @())) {
-            $kvId = Get-NestedValue $cert 'properties','keyVaultSecretId'
+            $kvId = Get-NestedValue $cert 'properties', 'keyVaultSecretId'
             if ($kvId) { $kvSecretIds.Add($kvId) }
         }
     }
@@ -1241,7 +1308,7 @@ function Test-KeyVaultAccess {
 
     # ── 3. Resolve MSI principal IDs (skip if caller already provided) ─
     if ($PrincipalMap.Count -eq 0) {
-        $uai = Get-NestedValue $AppGw 'identity','userAssignedIdentities'
+        $uai = Get-NestedValue $AppGw 'identity', 'userAssignedIdentities'
         if (-not $uai -or $uai -isnot [hashtable] -or $uai.Count -eq 0) {
             Write-Log 'AppGw has no user-assigned identity — cannot verify KV access. Ensure the identity has GET permission on the referenced Key Vault secrets.' -Level WARN
             return
@@ -1250,11 +1317,11 @@ function Test-KeyVaultAccess {
         $PrincipalMap = [ordered]@{}
         foreach ($uaiId in $uai.Keys) {
             $uaiShortName = ($uaiId -split '/')[-1]
-            $msiPath = "${uaiId}?api-version=2023-01-31"
+            $msiPath = "${uaiId}?api-version=2024-11-30"
             $response = Invoke-ArmRestMethod -Method GET -Path $msiPath -RawResponse
             if ($response.StatusCode -ge 200 -and $response.StatusCode -lt 300) {
                 $msiData = $response.Content | ConvertFrom-Json -AsHashtable
-                $msiPrincipalId = Get-NestedValue $msiData 'properties','principalId'
+                $msiPrincipalId = Get-NestedValue $msiData 'properties', 'principalId'
                 if ($msiPrincipalId) { $PrincipalMap[$uaiId] = $msiPrincipalId }
             }
             elseif ($response.StatusCode -in @(401, 403)) {
@@ -1281,19 +1348,19 @@ function Test-KeyVaultAccess {
     # Use Azure Resource Graph to find vaults across all accessible subscriptions
     foreach ($vaultName in $vaultNames) {
         # 4a. Find the vault via Resource Graph (cross-subscription)
-        $vaultData     = $null
+        $vaultData = $null
         $argBody = @{
             query         = "resources | where type =~ 'microsoft.keyvault/vaults' | where name =~ '$vaultName' | project id, name, location, resourceGroup, subscriptionId | take 1"
             subscriptions = @($SearchSubscriptionIds)
         }
-        $argPath   = '/providers/Microsoft.ResourceGraph/resources?api-version=2021-03-01'
+        $argPath = '/providers/Microsoft.ResourceGraph/resources?api-version=2021-03-01'
         $argResult = Invoke-ArmRestMethod -Method POST -Path $argPath -Body $argBody -AllowNotFound
         [array]$argData = @($argResult['data'] ?? @())
 
         if ($argData.Count -gt 0) {
             $vaultResourceId = $argData[0]['id']
-            $vaultPath       = "${vaultResourceId}?api-version=2022-07-01"
-            $vaultResp       = Invoke-ArmRestMethod -Method GET -Path $vaultPath -RawResponse
+            $vaultPath = "${vaultResourceId}?api-version=2022-07-01"
+            $vaultResp = Invoke-ArmRestMethod -Method GET -Path $vaultPath -RawResponse
             if ($vaultResp.StatusCode -ge 200 -and $vaultResp.StatusCode -lt 300) {
                 $vaultData = $vaultResp.Content | ConvertFrom-Json -AsHashtable
             }
@@ -1317,24 +1384,26 @@ function Test-KeyVaultAccess {
         Write-Log "Found Key Vault '$vaultName': $vaultResourceId" -Level INFO
 
         $vaultProps = $vaultData['properties']
-        $isRbac     = $vaultProps['enableRbacAuthorization'] -eq $true
+        $isRbac = $vaultProps['enableRbacAuthorization'] -eq $true
 
         # 4b. Check each MSI's access
         foreach ($entry in $principalMap.GetEnumerator()) {
-            $uaiId        = $entry.Key
-            $principalId  = $entry.Value
+            $uaiId = $entry.Key
+            $principalId = $entry.Value
             $uaiShortName = ($uaiId -split '/')[-1]
 
             if ($isRbac) {
                 # RBAC-based vault: check role assignments for this principalId
-                $raPath   = "${vaultResourceId}/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&`$filter=principalId eq '$principalId'"
-                $raResp   = Invoke-ArmRestMethod -Method GET -Path $raPath -RawResponse
+                $raPath = "${vaultResourceId}/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&`$filter=principalId eq '$principalId'"
+                $raResp = Invoke-ArmRestMethod -Method GET -Path $raPath -RawResponse
                 $raResult = if ($raResp.StatusCode -ge 200 -and $raResp.StatusCode -lt 300) {
                     $raResp.Content | ConvertFrom-Json -AsHashtable
-                } elseif ($raResp.StatusCode -in @(401, 403)) {
+                }
+                elseif ($raResp.StatusCode -in @(401, 403)) {
                     Write-Log "Cannot check RBAC on Key Vault '$vaultName' — cross-tenant access denied. Verify manually." -Level WARN
                     continue
-                } else { @{ value = @() } }
+                }
+                else { @{ value = @() } }
                 [array]$assignments = @($raResult['value'] ?? @())
 
                 if ($assignments.Count -eq 0) {
@@ -1352,14 +1421,14 @@ function Test-KeyVaultAccess {
             }
             else {
                 # Access-policy-based vault: check for principalId with GET on secrets or certificates
-                [array]$policies  = $vaultProps['accessPolicies'] ?? @()
+                [array]$policies = $vaultProps['accessPolicies'] ?? @()
                 $hasAccess = $false
                 foreach ($pol in $policies) {
                     if ($pol['objectId'] -eq $principalId) {
                         $secretPerms = @($pol['permissions']['secrets'] ?? @())
-                        $certPerms   = @($pol['permissions']['certificates'] ?? @())
+                        $certPerms = @($pol['permissions']['certificates'] ?? @())
                         $hasSecretGet = ($secretPerms -contains 'get') -or ($secretPerms -contains 'all')
-                        $hasCertGet   = ($certPerms -contains 'get')   -or ($certPerms -contains 'all')
+                        $hasCertGet = ($certPerms -contains 'get') -or ($certPerms -contains 'all')
                         if ($hasSecretGet -or $hasCertGet) {
                             Write-Log "Identity '$uaiShortName' has access policy on Key Vault '$vaultName' (secrets: $($secretPerms -join ','), certificates: $($certPerms -join ','))." -Level INFO
                             $hasAccess = $true
@@ -1395,7 +1464,7 @@ function Test-KeyVaultAccess {
         }
 
         # 4d. Verify each referenced secret/certificate exists on this vault
-        $vaultUrl   = "https://${vaultName}.vault.azure.net"
+        $vaultUrl = "https://${vaultName}.vault.azure.net"
         $vaultCerts = @($kvSecretIds | Where-Object { $_ -like "${vaultUrl}/*" })
         if ($vaultCerts.Count -gt 0) {
             try {
@@ -1515,7 +1584,7 @@ function Import-AppGwConfig {
     #>
     param([Parameter(Mandatory)][string]$ImportFilePath)
 
-    $raw    = Get-Content -Path $ImportFilePath -Raw -Encoding utf8
+    $raw = Get-Content -Path $ImportFilePath -Raw -Encoding utf8
     $export = $raw | ConvertFrom-Json -AsHashtable
 
     # Validate required sections
@@ -1619,7 +1688,9 @@ function Compare-AppGwConfig {
         $tgtJson = if ($null -ne $tgtVal) { $tgtVal | ConvertTo-Json -Depth 20 -Compress } else { '' }
         if ($srcJson -ne $tgtJson) {
             $action = if (-not $targetExists -or $tgtJson -eq '') { 'ADD' } elseif ($srcJson -eq '') { 'REMOVE' } else { 'UPDATE' }
-            $sectionDiffs.Add(@{ Section = 'properties'; Name = $prop; Action = $action; Detail = "Source: $srcJson | Target: $tgtJson" })
+            $srcDisplay = if ($srcJson -ne '') { $srcJson } else { '<does not exist>' }
+            $tgtDisplay = if ($tgtJson -ne '') { $tgtJson } else { '<does not exist>' }
+            $sectionDiffs.Add(@{ Section = 'properties'; Name = $prop; Action = $action; Detail = "Source: $srcDisplay | Target: $tgtDisplay" })
         }
     }
 
@@ -1627,11 +1698,18 @@ function Compare-AppGwConfig {
     foreach ($tlProp in @('tags', 'zones', 'location')) {
         $srcVal = $Source[$tlProp]
         $tgtVal = if ($targetExists) { $Target[$tlProp] } else { $null }
+        # Normalize zone order (order is not significant)
+        if ($tlProp -eq 'zones') {
+            if ($srcVal -is [array] -and $srcVal.Count -gt 0) { $srcVal = @($srcVal | Sort-Object) }
+            if ($tgtVal -is [array] -and $tgtVal.Count -gt 0) { $tgtVal = @($tgtVal | Sort-Object) }
+        }
         $srcJson = if ($null -ne $srcVal) { $srcVal | ConvertTo-Json -Depth 10 -Compress } else { '' }
         $tgtJson = if ($null -ne $tgtVal) { $tgtVal | ConvertTo-Json -Depth 10 -Compress } else { '' }
         if ($srcJson -ne $tgtJson) {
             $action = if ($tgtJson -eq '') { 'ADD' } elseif ($srcJson -eq '') { 'REMOVE' } else { 'UPDATE' }
-            $sectionDiffs.Add(@{ Section = 'top-level'; Name = $tlProp; Action = $action; Detail = "Source: $srcJson | Target: $tgtJson" })
+            $srcDisplay = if ($srcJson -ne '') { $srcJson } else { '<does not exist>' }
+            $tgtDisplay = if ($tgtJson -ne '') { $tgtJson } else { '<does not exist>' }
+            $sectionDiffs.Add(@{ Section = 'top-level'; Name = $tlProp; Action = $action; Detail = "Source: $srcDisplay | Target: $tgtDisplay" })
         }
     }
 
@@ -1661,8 +1739,8 @@ function Compare-AppGwConfig {
     }
 
     @{
-        Sections    = $sectionDiffs.ToArray()
-        DiagDiffs   = $diagDiffs.ToArray()
+        Sections     = $sectionDiffs.ToArray()
+        DiagDiffs    = $diagDiffs.ToArray()
         TargetExists = $targetExists
     }
 }
@@ -1711,13 +1789,13 @@ function Show-DiffReport {
             Write-Host "    [$($grp.Name)]" -ForegroundColor White
             foreach ($diff in $grp.Group) {
                 $icon = switch ($diff['Action']) {
-                    'ADD'    { '+' }
+                    'ADD' { '+' }
                     'REMOVE' { '-' }
                     'UPDATE' { '~' }
                 }
                 $color = switch ($diff['Action']) {
-                    'ADD'    { 'Green'  }
-                    'REMOVE' { 'Red'    }
+                    'ADD' { 'Green' }
+                    'REMOVE' { 'Red' }
                     'UPDATE' { 'Yellow' }
                 }
                 Write-Host "      [$icon] $($diff['Name']): $($diff['Detail'])" -ForegroundColor $color
@@ -1732,13 +1810,13 @@ function Show-DiffReport {
         Write-Host '  ───────────────────────────────────────────' -ForegroundColor DarkGray
         foreach ($dd in $diagDiffs) {
             $icon = switch ($dd['Action']) {
-                'ADD'    { '+' }
+                'ADD' { '+' }
                 'REMOVE' { '-' }
                 'UPDATE' { '~' }
             }
             $color = switch ($dd['Action']) {
-                'ADD'    { 'Green'  }
-                'REMOVE' { 'Red'    }
+                'ADD' { 'Green' }
+                'REMOVE' { 'Red' }
                 'UPDATE' { 'Yellow' }
             }
             Write-Host "    [$icon] $($dd['Name']): $($dd['Detail'])" -ForegroundColor $color
@@ -1757,13 +1835,14 @@ function Show-DiffReport {
     }
 
     # ── Summary ──────────────────────────────────────────────────────
-    $adds    = @($sections | Where-Object { $_['Action'] -eq 'ADD' }).Count
+    $adds = @($sections | Where-Object { $_['Action'] -eq 'ADD' }).Count
     $removes = @($sections | Where-Object { $_['Action'] -eq 'REMOVE' }).Count
     $updates = @($sections | Where-Object { $_['Action'] -eq 'UPDATE' }).Count
     Write-Host "  Summary: $adds add(s), $updates update(s), $removes removal(s), $($diagDiffs.Count) diagnostic setting change(s)." -ForegroundColor Cyan
     if ($isWhatIf) {
         Write-Host '  No changes were applied (WhatIf mode).' -ForegroundColor Cyan
-    } else {
+    }
+    else {
         Write-Host '  Applying changes...' -ForegroundColor Cyan
     }
     Write-Host '════════════════════════════════════════════════════════════' -ForegroundColor Cyan
@@ -1789,15 +1868,15 @@ function Deploy-AppGw {
     )
 
     $resourcePath = "${TargetResourceId}?api-version=$script:ApiVersionAppGw"
-    $rgName        = ($TargetResourceId -split '/resourceGroups/')[1] -split '/' | Select-Object -First 1
+    $rgName = ($TargetResourceId -split '/resourceGroups/')[1] -split '/' | Select-Object -First 1
 
     Write-Log 'Submitting PUT to create/update target Application Gateway...' -Level INFO
-    $response = Invoke-ArmRestMethod -Method PUT -Path $resourcePath -Body $Body -RawResponse
+    $response = Invoke-ArmWithRetry -Method PUT -Path $resourcePath -Body $Body -MaxRetries 3 -BaseDelaySeconds 30
 
     # ── Synchronous success ───────────────────────────────────────────
     if ($response.StatusCode -in @(200, 201)) {
         $result = $response.Content | ConvertFrom-Json -AsHashtable
-        $state  = Get-NestedValue $result 'properties','provisioningState'
+        $state = Get-NestedValue $result 'properties', 'provisioningState'
 
         if ($state -eq 'Succeeded') {
             Write-Log 'AppGw deployment completed (synchronous success).' -Level SUCCESS
@@ -1817,41 +1896,62 @@ function Deploy-AppGw {
     }
 
     # ── Poll provisioningState ───────────────────────────────────────
-    $deadline  = (Get-Date).AddMinutes($TimeoutMinutes)
+    $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
     $pollDelay = 15   # seconds between polls
-    $elapsed   = 0
+    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    $appGwName = ($TargetResourceId -split '/')[-1]
+    $progressId = 1
 
-    while ((Get-Date) -lt $deadline) {
-        Start-Sleep -Seconds $pollDelay
-        $elapsed += $pollDelay
-        $mins = [math]::Floor($elapsed / 60)
-        $secs = $elapsed % 60
+    try {
+        while ((Get-Date) -lt $deadline) {
+            $elapsedSec = [math]::Floor($stopwatch.Elapsed.TotalSeconds)
+            $totalSec   = $TimeoutMinutes * 60
+            $pct        = [math]::Min([math]::Floor(($elapsedSec / $totalSec) * 100), 99)
+            $mins       = [math]::Floor($elapsedSec / 60)
+            $secs       = $elapsedSec % 60
 
-        $pollResp  = Invoke-ArmRestMethod -Method GET -Path $resourcePath
-        $state     = Get-NestedValue $pollResp 'properties','provisioningState'
+            Write-Progress -Id $progressId -Activity "Deploying Application Gateway '$appGwName'" `
+                -Status "Waiting for provisioning... (${mins}m ${secs}s elapsed)" `
+                -PercentComplete $pct
 
-        Write-Log "  Provisioning state: $state  (${mins}m ${secs}s elapsed)" -Level INFO
+            Start-Sleep -Seconds $pollDelay
 
-        switch ($state) {
-            'Succeeded' {
-                Write-Log 'AppGw deployment completed successfully.' -Level SUCCESS
-                return
-            }
-            'Failed' {
-                $failMsg = 'AppGw deployment FAILED.'
-                $failMsg += "`n`nTo see the full error details:"
-                $failMsg += "`n  1. Open the Azure Portal"
-                $failMsg += "`n  2. Navigate to Resource Group '$rgName'"
-                $failMsg += "`n  3. Open the Activity Log (left menu)"
-                $failMsg += "`n  4. Filter by Operation = 'Create or Update Application Gateway' and Status = 'Failed'"
-                $failMsg += "`n  5. Click the failed entry and inspect the JSON tab → properties.statusMessage for the exact error"
-                $failMsg += "`n  Or use CLI: az monitor activity-log list --resource-group $rgName --status Failed --offset 1h --query `"[?operationName.value=='Microsoft.Network/applicationGateways/write'].properties.statusMessage`" -o json"
-                Write-Fatal $failMsg
-            }
-            'Canceled' {
-                Write-Fatal 'AppGw deployment was CANCELED.'
+            $pollResp = Invoke-ArmRestMethod -Method GET -Path $resourcePath
+            $state = Get-NestedValue $pollResp 'properties', 'provisioningState'
+
+            Write-Log "  Provisioning state: $state  (${mins}m ${secs}s elapsed)" -Level INFO
+
+            switch ($state) {
+                'Succeeded' {
+                    Write-Progress -Id $progressId -Activity "Deploying Application Gateway '$appGwName'" -Completed
+                    Write-Log 'AppGw deployment completed successfully.' -Level SUCCESS
+                    return
+                }
+                'Failed' {
+                    Write-Progress -Id $progressId -Activity "Deploying Application Gateway '$appGwName'" -Completed
+                    $failMsg = 'AppGw deployment FAILED.'
+                    $failMsg += "`n`nTo see the full error details:"
+                    $failMsg += "`n  1. Open the Azure Portal"
+                    $failMsg += "`n  2. Navigate to Resource Group '$rgName'"
+                    $failMsg += "`n  3. Open the Activity Log (left menu)"
+                    $failMsg += "`n  4. Filter by Operation = 'Create or Update Application Gateway' and Status = 'Failed'"
+                    $failMsg += "`n  5. Click the failed entry and inspect the JSON tab → properties.statusMessage for the exact error"
+                    $failMsg += "`n  Or use CLI: az monitor activity-log list --resource-group $rgName --status Failed --offset 1h --query `"[?operationName.value=='Microsoft.Network/applicationGateways/write'].properties.statusMessage`" -o json"
+                    Write-Fatal $failMsg
+                }
+                'Canceled' {
+                    Write-Progress -Id $progressId -Activity "Deploying Application Gateway '$appGwName'" -Completed
+                    Write-Fatal 'AppGw deployment was CANCELED.'
+                }
             }
         }
+
+        Write-Progress -Id $progressId -Activity "Deploying Application Gateway '$appGwName'" -Completed
+    }
+    finally {
+        # Ensure progress bar is cleared even on unexpected termination
+        Write-Progress -Id $progressId -Activity "Deploying Application Gateway '$appGwName'" -Completed
+        $stopwatch.Stop()
     }
 
     Write-Fatal "AppGw deployment timed out after $TimeoutMinutes minutes (last state: $state). Check the Activity Log on resource group '$rgName' for current status."
@@ -1882,9 +1982,9 @@ function Copy-DiagnosticSettings {
 
     # ── Create or update source settings on target ─────────────────
     foreach ($dsName in $srcByName.Keys) {
-        $setting     = $srcByName[$dsName]
+        $setting = $srcByName[$dsName]
         $settingBody = @{ properties = $setting['properties'] }
-        $putPath     = "${TargetResourceId}/providers/Microsoft.Insights/diagnosticSettings/${dsName}?api-version=$script:ApiVersionDiag"
+        $putPath = "${TargetResourceId}/providers/Microsoft.Insights/diagnosticSettings/${dsName}?api-version=$script:ApiVersionDiag"
 
         if ($tgtByName.ContainsKey($dsName)) {
             # Compare to skip no-op PUTs
@@ -1900,7 +2000,10 @@ function Copy-DiagnosticSettings {
             Write-Log "  Diagnostic setting '$dsName': creating." -Level INFO
         }
 
-        Invoke-ArmRestMethod -Method PUT -Path $putPath -Body $settingBody | Out-Null
+        $putResp = Invoke-ArmWithRetry -Method PUT -Path $putPath -Body $settingBody
+        if ($putResp.StatusCode -ge 400) {
+            Write-Log "  Diagnostic setting '$dsName': PUT failed ($($putResp.StatusCode)): $(Format-ArmErrorMessage $putResp)" -Level ERROR
+        }
         $ops++
     }
 
@@ -1909,7 +2012,10 @@ function Copy-DiagnosticSettings {
         if (-not $srcByName.ContainsKey($dsName)) {
             Write-Log "  Diagnostic setting '$dsName': deleting (not in source)." -Level WARN
             $delPath = "${TargetResourceId}/providers/Microsoft.Insights/diagnosticSettings/${dsName}?api-version=$script:ApiVersionDiag"
-            Invoke-ArmRestMethod -Method DELETE -Path $delPath | Out-Null
+            $delResp = Invoke-ArmWithRetry -Method DELETE -Path $delPath
+            if ($delResp.StatusCode -ge 400) {
+                Write-Log "  Diagnostic setting '$dsName': DELETE failed ($($delResp.StatusCode)): $(Format-ArmErrorMessage $delResp)" -Level ERROR
+            }
             $ops++
         }
     }
@@ -1944,7 +2050,7 @@ switch ($mode) {
         }
         Write-Log "Source AppGw '$SourceAppGwName' loaded (provisioningState: Succeeded)." -Level SUCCESS
 
-        $srcResourceId  = Build-AppGwResourceId $srcSubId $SourceResourceGroupName $SourceAppGwName
+        $srcResourceId = Build-AppGwResourceId $srcSubId $SourceResourceGroupName $SourceAppGwName
         [array]$srcDiag = Get-DiagnosticSettings -ResourceId $srcResourceId
         Write-Log "$($srcDiag.Count) diagnostic setting(s) found on source." -Level INFO
 
@@ -1958,16 +2064,16 @@ switch ($mode) {
 
     'Import' {
         # ── Step 1: Load export file ───────────────────────────────────
-        $imported      = Import-AppGwConfig -ImportFilePath $ImportPath
-        $appGw         = $imported.AppGw
+        $imported = Import-AppGwConfig -ImportFilePath $ImportPath
+        $appGw = $imported.AppGw
         [array]$diagSettings = $imported.DiagSettings
-        $meta          = $imported.Metadata
+        $meta = $imported.Metadata
 
-        $srcSubId      = $meta['sourceSubscriptionId']
-        $srcRg         = $meta['sourceResourceGroup']
-        $srcName       = $meta['sourceAppGwName']
+        $srcSubId = $meta['sourceSubscriptionId']
+        $srcRg = $meta['sourceResourceGroup']
+        $srcName = $meta['sourceAppGwName']
 
-        $tgtSubId      = Get-SubscriptionIdFromResourceId -ResourceId $TargetSubnetId
+        $tgtSubId = Get-SubscriptionIdFromResourceId -ResourceId $TargetSubnetId
         $tgtResourceId = Build-AppGwResourceId $tgtSubId $TargetResourceGroupName $TargetAppGwName
 
         $srcPrefix = Build-AppGwResourceId $srcSubId $srcRg $srcName
@@ -1979,10 +2085,10 @@ switch ($mode) {
 
         Write-Log 'Applying Phase 3 — remapping external references...' -Level INFO
         $extParams = @{
-            AppGw                  = $appGw
-            TargetSubnetId         = $TargetSubnetId
-            TargetPublicIpId       = $TargetPublicIpId
-            TargetPrivateIpAddress = $TargetPrivateIpAddress
+            AppGw                     = $appGw
+            TargetSubnetId            = $TargetSubnetId
+            TargetPublicIpId          = $TargetPublicIpId
+            TargetPrivateIpAddress    = $TargetPrivateIpAddress
             TargetPrivateLinkSubnetId = $TargetPrivateLinkSubnetId
         }
         Update-ExternalRefs @extParams
@@ -1993,6 +2099,7 @@ switch ($mode) {
         Write-Log 'Applying Phase 5 — setting target identity...' -Level INFO
         $p5Params = @{ AppGw = $appGw; TargetAppGwName = $TargetAppGwName }
         if ($PSBoundParameters.ContainsKey('TargetZones')) { $p5Params['TargetZones'] = $TargetZones }
+        if ($PSBoundParameters.ContainsKey('TargetLocation')) { $p5Params['TargetLocation'] = $TargetLocation }
         Update-TargetIdentity @p5Params
 
         # ── Step 3: Warn on stale external refs ────────────────────────
@@ -2032,7 +2139,8 @@ switch ($mode) {
         }
 
         # Advisory warnings
-        Show-AdvisoryWarnings -AppGw $appGw -TargetSubscriptionId $tgtSubId
+        $effectiveLocation = if ($PSBoundParameters.ContainsKey('TargetLocation')) { $TargetLocation } else { $appGw['location'] ?? '' }
+        Show-AdvisoryWarnings -AppGw $appGw -TargetSubscriptionId $tgtSubId -TargetLocation $effectiveLocation
 
         # Identity pre-flight (critical for cross-tenant Export/Import)
         $principalMap = Test-ManagedIdentityExists -AppGw $appGw
@@ -2055,7 +2163,7 @@ switch ($mode) {
         $diff = Compare-AppGwConfig -Source $appGw -Target $tgtAppGw -SourceDiagSettings $diagSettings -TargetDiagSettings $tgtDiag
         Show-DiffReport -DiffResult $diff -SslWarnings $sslWarnings
 
-        if (-not $WhatIfPreference) {
+        if ($PSCmdlet.ShouldProcess("Application Gateway '$TargetAppGwName' in '$TargetResourceGroupName'", 'Clone configuration')) {
             # Check if AppGw config actually differs before PUTting
             $srcJson = $appGw | ConvertTo-Json -Depth 100 -Compress
             $tgtJson = if ($tgtAppGw) { $tgtAppGw | ConvertTo-Json -Depth 100 -Compress } else { '' }
@@ -2081,11 +2189,11 @@ switch ($mode) {
         }
         Write-Log "Source AppGw '$SourceAppGwName' loaded (provisioningState: Succeeded)." -Level SUCCESS
 
-        $srcResourceId  = Build-AppGwResourceId $srcSubId $SourceResourceGroupName $SourceAppGwName
+        $srcResourceId = Build-AppGwResourceId $srcSubId $SourceResourceGroupName $SourceAppGwName
         [array]$srcDiag = Get-DiagnosticSettings -ResourceId $srcResourceId
         Write-Log "$($srcDiag.Count) diagnostic setting(s) found on source." -Level INFO
 
-        $tgtSubId      = Get-SubscriptionIdFromResourceId -ResourceId $TargetSubnetId
+        $tgtSubId = Get-SubscriptionIdFromResourceId -ResourceId $TargetSubnetId
         $tgtResourceId = Build-AppGwResourceId $tgtSubId $TargetResourceGroupName $TargetAppGwName
 
         # ── Step 2: Pre-flight — network isolation ─────────────────────
@@ -2100,11 +2208,11 @@ switch ($mode) {
 
         Write-Log 'Applying Phase 3 — remapping external references...' -Level INFO
         $extParams = @{
-            AppGw                        = $srcAppGw
-            TargetSubnetId               = $TargetSubnetId
-            TargetPublicIpId             = $TargetPublicIpId
-            TargetPrivateIpAddress       = $TargetPrivateIpAddress
-            TargetPrivateLinkSubnetId    = $TargetPrivateLinkSubnetId
+            AppGw                         = $srcAppGw
+            TargetSubnetId                = $TargetSubnetId
+            TargetPublicIpId              = $TargetPublicIpId
+            TargetPrivateIpAddress        = $TargetPrivateIpAddress
+            TargetPrivateLinkSubnetId     = $TargetPrivateLinkSubnetId
             TargetUserAssignedIdentityIds = $TargetUserAssignedIdentityIds
         }
         Update-ExternalRefs @extParams
@@ -2115,6 +2223,7 @@ switch ($mode) {
         Write-Log 'Applying Phase 5 — setting target identity...' -Level INFO
         $p5Params = @{ AppGw = $srcAppGw; TargetAppGwName = $TargetAppGwName }
         if ($PSBoundParameters.ContainsKey('TargetZones')) { $p5Params['TargetZones'] = $TargetZones }
+        if ($PSBoundParameters.ContainsKey('TargetLocation')) { $p5Params['TargetLocation'] = $TargetLocation }
         Update-TargetIdentity @p5Params
 
         # ── Step 4: Get target & validate ──────────────────────────────
@@ -2136,7 +2245,8 @@ switch ($mode) {
         }
 
         # Advisory warnings
-        Show-AdvisoryWarnings -AppGw $srcAppGw -TargetSubscriptionId $tgtSubId
+        $effectiveLocation = if ($PSBoundParameters.ContainsKey('TargetLocation')) { $TargetLocation } else { $srcAppGw['location'] ?? '' }
+        Show-AdvisoryWarnings -AppGw $srcAppGw -TargetSubscriptionId $tgtSubId -TargetLocation $effectiveLocation
 
         # Identity pre-flight
         $principalMap = Test-ManagedIdentityExists -AppGw $srcAppGw
@@ -2160,7 +2270,7 @@ switch ($mode) {
         $diff = Compare-AppGwConfig -Source $srcAppGw -Target $tgtAppGw -SourceDiagSettings $srcDiag -TargetDiagSettings $tgtDiag
         Show-DiffReport -DiffResult $diff -SslWarnings $sslWarnings
 
-        if (-not $WhatIfPreference) {
+        if ($PSCmdlet.ShouldProcess("Application Gateway '$TargetAppGwName' in '$TargetResourceGroupName'", 'Clone configuration')) {
             # Check if AppGw config actually differs before PUTting
             $srcJson = $srcAppGw | ConvertTo-Json -Depth 100 -Compress
             $tgtJson = if ($tgtAppGw) { $tgtAppGw | ConvertTo-Json -Depth 100 -Compress } else { '' }

@@ -36,6 +36,7 @@ Clones an Azure Application Gateway configuration from a source to a target — 
 | `-TargetPrivateIpAddress` | No | Private IP address for the target private frontend |
 | `-TargetPrivateLinkSubnetId` | No | Full ARM resource ID of the Private Link subnet |
 | `-TargetZones` | No | Availability zones for the target (e.g. `'1','2','3'`). Overrides source zones |
+| `-TargetLocation` | No | Azure region for the target (e.g. `'westeurope'`). Overrides source location |
 | `-TargetUserAssignedIdentityIds` | No | Managed identity resource IDs (Direct mode only) |
 
 ### Mode-Specific Parameters
@@ -45,6 +46,7 @@ Clones an Azure Application Gateway configuration from a source to a target — 
 | `-ExportPath` | Export | File path to write the export JSON |
 | `-ImportPath` | Import | File path of the export JSON to import |
 | `-WhatIf` | Direct/Import | Preview changes without applying them |
+| `-Confirm` | Direct/Import | Prompt for confirmation before deploying |
 
 ## Examples
 
@@ -179,6 +181,7 @@ These properties are environment-specific and are automatically remapped to the 
 | Private IP address | `-TargetPrivateIpAddress` parameter |
 | Private Link subnet | `-TargetPrivateLinkSubnetId` parameter |
 | Availability zones | `-TargetZones` parameter |
+| Location | `-TargetLocation` parameter |
 | Managed identity IDs | `-TargetUserAssignedIdentityIds` parameter |
 | Internal cross-references | Automatically rewritten to target AppGw resource ID |
 
@@ -195,6 +198,8 @@ Before deploying, the script validates:
 - **Zone mismatch** on existing targets — advisory warning (zones are immutable)
 - **SKU compatibility** between source and target
 - **Managed identity** existence and Key Vault access permissions
+- **Diagnostic sinks** existence (Log Analytics workspace, Storage Account, Event Hub)
+- **Cross-region Key Vault** accessibility when `-TargetLocation` differs from source region
 
 ## Limitations
 
@@ -204,7 +209,8 @@ Before deploying, the script validates:
 | **Private endpoint connections** | Managed by PE consumers, not the AppGw owner. Stripped during clone — consumers must reconnect |
 | **Zones are immutable** | Cannot be changed on an existing AppGw. Use `-TargetZones` only when creating a new target |
 | **WAF policies** | Linked by reference, not copied. Must exist and be accessible from the target subscription |
-| **Deployment time** | AppGw PUT operations can take 10–30 minutes. The script polls for completion |
+| **Deployment time** | AppGw PUT operations can take 10–30 minutes. The script shows a progress bar and polls for completion |
+| **Transient failures** | ARM REST calls (429, 500, 502, 503, 504) are automatically retried with exponential backoff |
 
 ## Drift Correction
 
